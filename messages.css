@@ -1,0 +1,29 @@
+/* 留言 UI：文字直接浮在场景上，difference 混合让文字随场景自动反相；
+   混合只作用于文字元素，送出按钮保持正常混合的深色块；
+   收到的话由 3D 场景内的文字精灵呈现（parrot-received 事件），DOM 卡片隐藏 */
+#messageDock {position:fixed; z-index:7; bottom:clamp(16px,4vh,42px); left:50%; transform:translateX(-50%);
+  width:min(390px,calc(100vw - 28px));
+  font-family:"Helvetica Neue","Segoe UI","PingFang SC","Microsoft YaHei",system-ui,sans-serif}
+.messageHeading {display:flex; justify-content:flex-end; align-items:center; margin-bottom:8px}
+#onlineState {font-size:11px; color:#fff; mix-blend-mode:difference}
+#messageForm {display:flex; gap:8px}
+#messageInput {min-width:0; flex:1; border:0; border-radius:10px; background:transparent; color:#fff; mix-blend-mode:difference; padding:10px 12px; font:inherit; font-size:13.5px}
+#messageInput::placeholder {color:rgba(255,255,255,.55)}
+#messageInput:focus-visible, #sendMessage:focus-visible {outline:2px solid #26261f; outline-offset:2px}
+#sendMessage {border:0; border-radius:10px; padding:0 18px; background:#26261f; color:#f4f2ec; font:inherit; font-size:13.5px; cursor:pointer}
+#sendMessage:disabled {opacity:.45; cursor:default}
+#sendState {font-size:11px; color:#fff; mix-blend-mode:difference; min-height:15px; margin-top:6px}
+/* 收到/念叨一句话时的浮窗提示：纯文字浮在场景上方，出现→停留→淡出，7 秒后自动消失 */
+#receivedMessage {position:fixed; z-index:8; left:50%; top:clamp(18px,6vh,54px); transform:translateX(-50%);
+  width:min(440px,calc(100vw - 32px)); text-align:center; pointer-events:none;
+  font-family:"Helvetica Neue","Segoe UI","PingFang SC","Microsoft YaHei",system-ui,sans-serif;
+  color:#fff; mix-blend-mode:difference;
+  animation:receivedFloat 7s ease both}
+#receivedMessage span {display:block; font-size:11px; letter-spacing:.08em; opacity:.72; margin-bottom:6px}
+#receivedMessage p {margin:0; font-size:16px; line-height:1.5; font-weight:500}
+@keyframes receivedFloat {
+  0% {opacity:0; transform:translate(-50%,10px)}
+  7% {opacity:1; transform:translate(-50%,0)}
+  88% {opacity:1; transform:translate(-50%,0)}
+  100% {opacity:0; transform:translate(-50%,-8px)}
+}

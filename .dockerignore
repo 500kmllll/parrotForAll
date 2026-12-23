@@ -1,0 +1,9 @@
+*
+!Dockerfile
+!index.html
+!messages.js
+!messages.css
+!parrot.glb
+!message_server.py
+!vendor/
+!vendor/**

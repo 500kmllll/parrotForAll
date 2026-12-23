@@ -1,0 +1,1860 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"/>
+<script type="importmap">{"imports":{"three":"./vendor/three/build/three.module.js"}}</script>
+<title>你是一只鹦鹉！</title>
+<style>
+  :root{
+    --ink:#26261f;
+    --muted:#8f8b81;
+  }
+  *{box-sizing:border-box}
+  html,body{margin:0;width:100%;height:100%;overflow:hidden;background:#e4e1dd;color:var(--ink);
+    font-family:"Helvetica Neue","Segoe UI","PingFang SC","Microsoft YaHei",system-ui,sans-serif;
+    -webkit-font-smoothing:antialiased;overscroll-behavior:none}
+  #glow,#vignette,#grain{position:fixed;inset:0;pointer-events:none}
+  #vignette{background:radial-gradient(120% 90% at 50% 45%, rgba(0,0,0,0) 42%, rgba(96,90,72,.12) 100%)}
+  #grain{opacity:.1;mix-blend-mode:overlay;
+    background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='160'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.85' numOctaves='3'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)' opacity='.22'/%3E%3C/svg%3E")}
+  #stage{position:fixed;inset:0;width:100%;height:100%;display:block}
+
+  /* ---- 留言 UI：文字直接浮在场景上，difference 混合让文字随场景自动反相（浅处深字、深处浅字）。
+     混合只下放到文字元素本身，送出按钮保持正常混合的深色块 ---- */
+  #messageDock{position:fixed;z-index:7;bottom:24px;left:50%;transform:translateX(-50%);
+    width:min(390px,calc(100vw - 28px))}
+
+  /* 在线访客列表：纯文字 + 色点浮在场景上，文字 difference 混合，点击拜访 */
+  #userList{position:fixed;left:clamp(14px,2.6vw,40px);top:50%;transform:translateY(-50%);z-index:7;
+    display:none;flex-direction:column;gap:6px}
+  .userItem{display:flex;align-items:center;gap:9px;padding:7px 9px;border-radius:10px;cursor:pointer;
+    border:0;background:transparent;box-shadow:none;
+    font:inherit;font-size:12.5px;transition:.2s}
+  .userItem:hover{background:rgba(38,38,31,.06)}
+  .userItem.active{background:rgba(38,38,31,.08)}
+  .userItem.me{cursor:default}
+  .uid{min-width:3.2em;color:#fff;mix-blend-mode:difference}
+  .dots{display:flex;gap:3px}
+  .dots i{width:8px;height:8px;border-radius:50%;display:block}
+
+</style>
+<link rel="stylesheet" href="./messages.css"/>
+</head>
+<body>
+<canvas id="stage"></canvas>
+<div id="vignette"></div>
+<div id="grain"></div>
+
+<!-- 摄像头 video 仅内部使用（隐藏），页面上无任何可见文字 -->
+<video id="cam" playsinline autoplay muted style="position:fixed;right:-9999px;bottom:-9999px;width:1px;height:1px;pointer-events:none;"></video>
+
+<section id="messageDock" aria-label="给鹦鹉留言">
+  <div class="messageHeading"><span id="onlineState" role="status">正在连接</span></div>
+  <form id="messageForm">
+    <input id="messageInput" aria-label="留言内容" placeholder="写一句话，让鹦鹉带给别人" maxlength="120" autocomplete="off" required />
+    <button id="sendMessage" type="submit" disabled>送出</button>
+  </form>
+  <div id="sendState" role="status" aria-live="polite"></div>
+</section>
+<aside id="receivedMessage" aria-live="polite" aria-label="收到的羽信" hidden><span>鹦鹉带来的话</span><p></p></aside>
+<section id="userList" aria-label="在线访客"></section>
+<script src="./messages.js" defer></script>
+
+<script type="module">
+import * as THREE from 'three';
+import { GLTFLoader } from './vendor/three/examples/jsm/loaders/GLTFLoader.js';
+
+/* ---------------------------------------------------------------- renderer */
+const canvas = document.querySelector('#stage');
+const renderer = new THREE.WebGLRenderer({ canvas, antialias:true, alpha:true, powerPreference:'high-performance' });
+renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.5));
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+renderer.toneMapping = THREE.NeutralToneMapping;   /* 比 ACES 更保饱和度，颜色鲜明不发灰 */
+renderer.toneMappingExposure = 1.1;
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0xe4e1dd);   /* 暖浅灰纯色背景，参考低多边形示例的干净氛围 */
+const camera = new THREE.PerspectiveCamera(22, 1, 0.1, 300);
+
+/* 羽毛的柔和光泽：竖直渐变环境（上天光、下暖反光），给 MeshPhysical 提供反射 */
+const envC = document.createElement('canvas');
+envC.width = 8; envC.height = 64;
+const envG = envC.getContext('2d');
+const envGrad = envG.createLinearGradient(0, 0, 0, 64);
+envGrad.addColorStop(0, '#e9f1fb');
+envGrad.addColorStop(1, '#e5dcc8');
+envG.fillStyle = envGrad; envG.fillRect(0, 0, 8, 64);
+const envTex = new THREE.CanvasTexture(envC);
+envTex.mapping = THREE.EquirectangularReflectionMapping;
+envTex.colorSpace = THREE.SRGBColorSpace;
+const pmrem = new THREE.PMREMGenerator(renderer);
+scene.environment = pmrem.fromEquirectangular(envTex).texture;
+scene.environmentIntensity = 0.4;    /* 环境补光给一点柔亮感 */
+pmrem.dispose(); envTex.dispose();
+
+/* 极简布光：天光 + 主光 + 一点冷侧逆光（强度收敛，避免受光面过曝发白） */
+scene.add(new THREE.HemisphereLight(0xe9f0fa, 0xd9cdb2, 0.92));
+const keyLight = new THREE.DirectionalLight(0xfff4e2, 1.72); keyLight.position.set(-6, 9, 6); scene.add(keyLight);
+const rimLight = new THREE.DirectionalLight(0xd6e4f2, 0.5); rimLight.position.set(4.2, 3.2, -4.4); scene.add(rimLight);
+
+/* ---------------------------------------------------------------- palette */
+const PART_KEYS = ['head', 'body', 'wing', 'tail', 'cheek'];
+const PART_LABEL = { head:'头冠', body:'胸羽', wing:'双翼', tail:'尾羽', cheek:'面颊' };
+const DEFAULT_PALETTE = {
+  head:'#e9b086', body:'#88b492', wing:'#4f8770', tail:'#356272', cheek:'#E62929'
+};
+const paletteColor = {};   // current (animated) colours
+const targetColor = {};    // colours we are easing towards
+for (const k of PART_KEYS){
+  paletteColor[k] = new THREE.Color(DEFAULT_PALETTE[k]);
+  targetColor[k] = new THREE.Color(DEFAULT_PALETTE[k]);
+}
+
+/* ---------------------------------------------------------------- clothes pattern canvas + texture */
+/* 裁衣服纹理的小 canvas（128x128，足够 tile） */
+const PAT_SIZE = 256;
+const patternCanvas = document.createElement('canvas');
+patternCanvas.width = PAT_SIZE; patternCanvas.height = PAT_SIZE;
+const patternCtx = patternCanvas.getContext('2d');
+patternCtx.fillStyle = '#7a7a7a'; patternCtx.fillRect(0, 0, PAT_SIZE, PAT_SIZE);  /* 默认：中灰 */
+const patternTexture = new THREE.CanvasTexture(patternCanvas);
+patternTexture.wrapS = THREE.RepeatWrapping;
+patternTexture.wrapT = THREE.RepeatWrapping;
+patternTexture.repeat.set(2.2, 1.6);
+patternTexture.anisotropy = 4;
+patternTexture.colorSpace = THREE.SRGBColorSpace;
+
+/* ---------------------------------------------------------------- the bird */
+const rig = new THREE.Group();          // rotated / placed bird
+const birdRoot = new THREE.Group();     // original glTF root (kept for pivots)
+rig.add(birdRoot);
+scene.add(rig);
+
+const headUniforms = {
+  uYaw:{ value:0 }, uPitch:{ value:0 }, uRoll:{ value:0 }, uLift:{ value:0 },
+  uNeckLo:{ value:0.64 }, uNeckHi:{ value:0.715 },
+  uColorBody:{ value:new THREE.Color(DEFAULT_PALETTE.body) },
+  uColorHead:{ value:new THREE.Color(DEFAULT_PALETTE.head) },
+  uColorCheek:{ value:new THREE.Color(DEFAULT_PALETTE.cheek) },
+  uRegionMask:{ value:null },
+  /* 衣服纹理贴图（三平面投影采样） */
+  uPatternMap:{ value: patternTexture },
+  uPatternStrength:{ value: 0 },   /* 采到衣服后设为 1，直接把衣服贴满全身 */
+  uPatternScale:{ value: 2.4 }        /* 越大=图案越密 */
+};
+
+const parts = { body:null, wings:[], tail:null, feet:null };
+let ready = false;
+
+/* ---- region mask painted from the original texture (eyes / beak stay untouched) */
+function buildRegionMask(image){
+  const w = image.width, h = image.height;
+  const cv = document.createElement('canvas');
+  cv.width = w; cv.height = h;
+  const ctx = cv.getContext('2d', { willReadFrequently:true });
+  ctx.drawImage(image, 0, 0, w, h);
+  const src = ctx.getImageData(0, 0, w, h).data;
+  const n = w * h;
+  const eye = new Uint8Array(n), beak = new Uint8Array(n), cheek = new Uint8Array(n);
+
+  for (let i = 0; i < n; i++){
+    const o = i * 4;
+    const r = src[o] / 255, g = src[o + 1] / 255, b = src[o + 2] / 255;
+    const mx = Math.max(r, g, b), mn = Math.min(r, g, b);
+    const sat = mx > 1e-4 ? (mx - mn) / mx : 0;
+    const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+    if (lum < 0.34 && sat < 0.62){ eye[i] = 1; continue; }
+    if (sat > 0.10 && b > r + 0.035 && b > g + 0.07){ beak[i] = 1; continue; }
+    if (sat > 0.28 && r > g + 0.11 && r > b + 0.07){ cheek[i] = 1; continue; }
+  }
+
+  /* a bright pixel wrapped in darkness belongs to the eye highlight -> keep it too */
+  const W = w + 1;
+  const integral = new Int32Array(W * (h + 1));
+  for (let y = 0; y < h; y++){
+    let row = 0;
+    for (let x = 0; x < w; x++){
+      row += eye[y * w + x];
+      integral[(y + 1) * W + x + 1] = integral[y * W + x + 1] + row;
+    }
+  }
+  const R = 11;
+  for (let y = 0; y < h; y++){
+    for (let x = 0; x < w; x++){
+      const i = y * w + x;
+      if (eye[i]) continue;
+      const x0 = Math.max(0, x - R), x1 = Math.min(w - 1, x + R);
+      const y0 = Math.max(0, y - R), y1 = Math.min(h - 1, y + R);
+      const area = (x1 - x0 + 1) * (y1 - y0 + 1);
+      const cnt = integral[(y1 + 1) * W + x1 + 1] - integral[y0 * W + x1 + 1]
+                - integral[(y1 + 1) * W + x0] + integral[y0 * W + x0];
+      if (cnt / area > 0.42) eye[i] = 1;
+    }
+  }
+
+  /* soften every channel so the transition is not a hard pixel edge */
+  const blur = (a) => {
+    const tmp = new Float32Array(n), out = new Uint8Array(n);
+    const rad = 2;
+    for (let y = 0; y < h; y++){
+      for (let x = 0; x < w; x++){
+        let s = 0, c = 0;
+        for (let k = -rad; k <= rad; k++){
+          const xx = x + k; if (xx < 0 || xx >= w) continue;
+          s += a[y * w + xx]; c++;
+        }
+        tmp[y * w + x] = s / c;
+      }
+    }
+    for (let y = 0; y < h; y++){
+      for (let x = 0; x < w; x++){
+        let s = 0, c = 0;
+        for (let k = -rad; k <= rad; k++){
+          const yy = y + k; if (yy < 0 || yy >= h) continue;
+          s += tmp[yy * w + x]; c++;
+        }
+        out[y * w + x] = Math.round(255 * (s / c));
+      }
+    }
+    return out;
+  };
+  const eyeB = blur(eye), beakB = blur(beak), cheekB = blur(cheek);
+  const data = new Uint8Array(n * 4);
+  for (let i = 0; i < n; i++){
+    data[i * 4] = eyeB[i];
+    data[i * 4 + 1] = beakB[i];
+    data[i * 4 + 2] = cheekB[i];
+    data[i * 4 + 3] = 255;
+  }
+  const tex = new THREE.DataTexture(data, w, h, THREE.RGBAFormat, THREE.UnsignedByteType);
+  tex.magFilter = THREE.LinearFilter;
+  tex.minFilter = THREE.LinearFilter;
+  tex.generateMipmaps = false;
+  tex.colorSpace = THREE.NoColorSpace;
+  tex.flipY = false;
+  tex.needsUpdate = true;
+  return tex;
+}
+
+/* ---- head articulation, injected into the glTF body material
+   U 是该鹦鹉实例自己的 uniform 集（自己的鸟用 headUniforms，远处的鸟各自一套） */
+function patchBodyMaterial(mat, U){
+  mat.onBeforeCompile = (shader) => {
+    Object.assign(shader.uniforms, U);
+    shader.vertexShader = shader.vertexShader
+      .replace('#include <common>', `#include <common>
+        uniform float uYaw; uniform float uPitch; uniform float uRoll; uniform float uLift;
+        uniform float uNeckLo; uniform float uNeckHi;
+        varying float vObjY;
+        varying vec2 vObjXY; varying vec2 vObjYZ; varying vec2 vObjXZ;
+        varying vec3 vPatN;
+        mat3 hpRotY(float a){ float c = cos(a), s = sin(a); return mat3(c, 0.0, -s, 0.0, 1.0, 0.0, s, 0.0, c); }
+        mat3 hpRotX(float a){ float c = cos(a), s = sin(a); return mat3(1.0, 0.0, 0.0, 0.0, c, s, 0.0, -s, c); }
+        mat3 hpRotZ(float a){ float c = cos(a), s = sin(a); return mat3(c, s, 0.0, -s, c, 0.0, 0.0, 0.0, 1.0); }
+      `)
+      .replace('#include <beginnormal_vertex>', `#include <beginnormal_vertex>
+        float headW = smoothstep(uNeckLo, uNeckHi, position.y);
+        mat3 headRot = hpRotY(uYaw * headW) * hpRotX(uPitch * headW) * hpRotZ(uRoll * headW);
+        objectNormal = headRot * objectNormal;
+      `)
+      .replace('#include <begin_vertex>', `#include <begin_vertex>
+        vec3 neckPivot = vec3(0.33, uNeckLo, 0.0);
+        transformed = neckPivot + headRot * (position - neckPivot) + vec3(0.0, uLift * headW, 0.0);
+        vObjY = position.y;
+        /* 三平面投影用：把模型 XYZ 分量 varying 出去 */
+        vObjXY = position.xy;
+        vObjYZ = position.yz;
+        vObjXZ = position.xz;
+        vPatN = objectNormal;
+      `);
+
+    shader.fragmentShader = shader.fragmentShader
+      .replace('#include <common>', `#include <common>
+        uniform vec3 uColorBody; uniform vec3 uColorHead; uniform vec3 uColorCheek;
+        uniform sampler2D uRegionMask;
+        uniform float uNeckLo; uniform float uNeckHi;
+        varying float vObjY;
+        /* 衣服纹理：三平面投影 */
+        uniform sampler2D uPatternMap;
+        uniform float uPatternStrength;
+        uniform float uPatternScale;
+        varying vec2 vObjXY; varying vec2 vObjYZ; varying vec2 vObjXZ;
+        varying vec3 vPatN;
+      `)
+      .replace('#include <map_fragment>', `
+        #ifdef USE_MAP
+          vec4 baseTexel = texture2D( map, vMapUv );
+          vec3 srgb = pow( max( baseTexel.rgb, vec3( 0.0 ) ), vec3( 0.4545 ) );
+          float lum = dot( srgb, vec3( 0.299, 0.587, 0.114 ) );
+          vec4 region = texture2D( uRegionMask, vMapUv );
+
+          float headMix = smoothstep( uNeckLo - 0.015, uNeckHi + 0.02, vObjY );
+          vec3 plumage = mix( uColorBody, uColorHead, headMix );
+
+          float shade = 0.58 + 0.56 * lum;
+          shade *= mix( 0.86, 1.02, smoothstep( 0.10, 0.86, vObjY ) );
+          vec3 col = plumage * shade;
+          col = mix( col, uColorCheek * ( 0.66 + 0.5 * lum ), region.b );
+
+          /* --- 三平面投影：把衣服纹理贴到身体上 --- */
+          vec2 tUVx = vObjYZ * uPatternScale;
+          vec2 tUVy = vObjXZ * uPatternScale;
+          vec2 tUVz = vObjXY * uPatternScale;
+          vec3 px = texture2D( uPatternMap, tUVx ).rgb;
+          vec3 py = texture2D( uPatternMap, tUVy ).rgb;
+          vec3 pz = texture2D( uPatternMap, tUVz ).rgb;
+          vec3 pN = normalize( vPatN );
+          vec3 pw = abs( pN );
+          pw /= pw.x + pw.y + pw.z + 1e-5;
+          vec3 patCol = px * pw.x + py * pw.y + pz * pw.z;
+          /* 轻微拉一点对比，让布料的织纹/图案在光照下不至于糊成一片纯色 */
+          patCol = clamp( ( patCol - 0.5 ) * 1.18 + 0.5, 0.0, 1.0 );
+          /* 直接把衣服那块像素铺到身上；面颊留给固定的腮红，眼/喙由 keep 保护 */
+          col = mix( col, patCol, uPatternStrength * ( 1.0 - region.b ) );
+
+          float keep = max( region.r, region.g );
+          diffuseColor.rgb = mix( col, baseTexel.rgb, keep );
+        #endif
+      `);
+  };
+  mat.customProgramCacheKey = () => 'parrot-body-v2-pattern';
+  return mat;
+}
+
+/* 简化版 patch：只给翅膀/尾羽贴衣服纹理，不加头部枢轴和 region mask */
+function patchPlainMaterial(mat, U){
+  mat.onBeforeCompile = (shader) => {
+    Object.assign(shader.uniforms, {
+      uPatternMap: U.uPatternMap,
+      uPatternStrength: U.uPatternStrength,
+      uPatternScale: U.uPatternScale
+    });
+    shader.vertexShader = shader.vertexShader
+      .replace('#include <common>', `#include <common>
+        varying vec2 vObjXY; varying vec2 vObjYZ; varying vec2 vObjXZ;
+        varying vec3 vPatN;
+      `)
+      .replace('#include <begin_vertex>', `#include <begin_vertex>
+        vObjXY = position.xy;
+        vObjYZ = position.yz;
+        vObjXZ = position.xz;
+        vPatN = objectNormal;
+      `);
+    shader.fragmentShader = shader.fragmentShader
+      .replace('#include <common>', `#include <common>
+        uniform sampler2D uPatternMap;
+        uniform float uPatternStrength;
+        uniform float uPatternScale;
+        varying vec2 vObjXY; varying vec2 vObjYZ; varying vec2 vObjXZ;
+        varying vec3 vPatN;
+      `)
+      .replace('#include <map_fragment>', `#include <map_fragment>
+          vec2 tUVx = vObjYZ * uPatternScale;
+          vec2 tUVy = vObjXZ * uPatternScale;
+          vec2 tUVz = vObjXY * uPatternScale;
+          vec3 px = texture2D( uPatternMap, tUVx ).rgb;
+          vec3 py = texture2D( uPatternMap, tUVy ).rgb;
+          vec3 pz = texture2D( uPatternMap, tUVz ).rgb;
+          vec3 pN = normalize( vPatN );
+          vec3 pw = abs( pN );
+          pw /= pw.x + pw.y + pw.z + 1e-5;
+          vec3 patCol = px * pw.x + py * pw.y + pz * pw.z;
+          patCol = clamp( ( patCol - 0.5 ) * 1.18 + 0.5, 0.0, 1.0 );
+          diffuseColor.rgb = mix( diffuseColor.rgb, patCol, uPatternStrength );
+      `);
+  };
+  mat.customProgramCacheKey = () => 'parrot-plain-pattern';
+  return mat;
+}
+
+/* ------------------------------------------------- other visitors' parrots */
+/* 每个在线访客的鹦鹉在场景远处占一个位置，面朝别的方向，不看镜头 */
+let protoClone = null;          // glb 场景的原始克隆（未被自己的鸟改造过）
+let sharedRegionMask = null;    // 所有鹦鹉共用同一张眼/喙保护贴图
+let modelCenter = null;         // 模型的水平中心（用于把每只鸟居中到自己的位置）
+let modelTopY = 0;              // 模型最高点（放名字牌用）
+const remotes = [];
+/* 不拜访时远处的鹦鹉站得很远，在画面里只占很小的面积。
+   槽位不写死坐标，按单人取景的相机距离成比例计算（buildRemoteSlots）：
+   fz = 深度比例（越深鸟越小），f = 在自己深度处偏向画面边缘的比例 */
+const REMOTE_SLOTS = [];
+const REMOTE_SLOT_PATTERN = [
+  { f:-0.42, fz:-9.5, ry: 2.35 },
+  { f: 0.48, fz:-10.2, ry:-2.50 },
+  { f:-0.65, fz:-10.9, ry: 1.75 },
+  { f: 0.72, fz:-11.6, ry:-1.90 },
+  { f:-0.90, fz:-12.3, ry: 2.60 },
+  { f: 0.96, fz:-13.0, ry:-2.70 }
+];
+function buildRemoteSlots(){
+  if (!frameInfo || !frameInfo.dist) return;
+  const aspect = window.innerWidth / Math.max(1, window.innerHeight);
+  const t = Math.tan(THREE.MathUtils.degToRad(camera.fov) / 2);
+  for (let i = 0; i < REMOTE_SLOT_PATTERN.length; i++){
+    const s = REMOTE_SLOT_PATTERN[i];
+    const D = -s.fz * frameInfo.dist;              /* 该槽位到相机的距离 */
+    REMOTE_SLOTS[i] = { x: s.f * D * t * aspect, z: s.fz * frameInfo.dist, ry: s.ry };
+  }
+}
+const VISIT_RY = -0.35;   /* 拜访时对方身体的朝向：面向自己的鹦鹉，略微朝镜头 */
+let visitTarget = null;         // 当前拜访的鹦鹉（null = 只看自己的）
+let lastRemoteUsers = [];
+let nextInteract = 0;
+const REMOTE_HEAD_TOWARD = 0.15;   /* 拜访时对方头部再朝自己的鹦鹉转一点（身体已基本朝它，符号按实测调整） */
+const OWN_HEAD_TOWARD = -0.5;      /* 拜访时自己的头朝对方的转向 */
+
+function makeRemoteUniforms(){
+  return {
+    uYaw:{ value:0 }, uPitch:{ value:0 }, uRoll:{ value:0 }, uLift:{ value:0 },
+    uNeckLo:{ value:0.64 }, uNeckHi:{ value:0.715 },
+    uColorBody:{ value:new THREE.Color(DEFAULT_PALETTE.body) },
+    uColorHead:{ value:new THREE.Color(DEFAULT_PALETTE.head) },
+    uColorCheek:{ value:new THREE.Color(DEFAULT_PALETTE.cheek) },
+    uRegionMask:{ value: sharedRegionMask },
+    uPatternMap:{ value: patternTexture },
+    uPatternStrength:{ value:0 },          /* 远处的鸟只显示采样颜色，不贴衣服纹理 */
+    uPatternScale:{ value: headUniforms.uPatternScale.value }
+  };
+}
+
+/* 程序化"羽枝"凹凸纹理：斜向短绒条纹模拟羽毛排布。
+   所有鹦鹉共享同一份纹理（256²，GPU 上仅约 260KB），几乎零内存/性能开销 */
+const furBumpTex = (() => {
+  const c = document.createElement('canvas');
+  c.width = c.height = 256;
+  const g = c.getContext('2d');
+  g.fillStyle = '#808080'; g.fillRect(0, 0, 256, 256);   /* 中灰 = 无凹凸 */
+  for (let i = 0; i < 300; i++){
+    const x = Math.random() * 256, y = Math.random() * 256;
+    const len = 7 + Math.random() * 12, ang = -0.62 + Math.random() * 0.25;
+    g.strokeStyle = Math.random() < 0.5 ? 'rgba(255,255,255,.34)' : 'rgba(0,0,0,.30)';
+    g.lineWidth = 1.3;
+    g.beginPath();
+    g.moveTo(x, y);
+    g.quadraticCurveTo(
+      x + Math.cos(ang) * len * 0.5, y + Math.sin(ang) * len * 0.5 + 2.5,
+      x + Math.cos(ang) * len, y + Math.sin(ang) * len
+    );
+    g.stroke();
+  }
+  const t = new THREE.CanvasTexture(c);
+  t.wrapS = t.wrapT = THREE.RepeatWrapping;
+  t.repeat.set(5, 3);
+  return t;
+})();
+
+/* 给一份 glb 场景克隆穿衣服：按 mesh 名字建材质并打上 U 的补丁 */
+function dressParrot(rootObj, U){
+  const p = { body:null, wings:[], tail:null, feet:null };
+  rootObj.traverse((o) => {
+    if (!o.isMesh) return;
+    const name = o.name || '';
+    if (name.includes('鸟整体') || name.includes('meshes[0]')){
+      const map = o.material && o.material.map ? o.material.map : null;
+      const mat = new THREE.MeshPhysicalMaterial({
+        map, color: 0xffffff, roughness: 0.78, metalness: 0.0,
+        bumpMap: furBumpTex, bumpScale: 0.5,
+        sheen: 0.5, sheenRoughness: 0.9, sheenColor: new THREE.Color(0xfff3e4),
+        specularIntensity: 0.45
+      });
+      o.material = patchBodyMaterial(mat, U);
+      p.body = o;
+    } else if (name.includes('翅膀')){
+      const mat = new THREE.MeshPhysicalMaterial({
+        color: 0xffffff, roughness: 0.75, metalness: 0.0,
+        bumpMap: furBumpTex, bumpScale: 0.45,
+        sheen: 0.72, sheenRoughness: 0.75, sheenColor: new THREE.Color(0xfff0dd),
+        specularIntensity: 0.45
+      });
+      o.material = patchPlainMaterial(mat, U);
+      p.wings.push(o);
+    } else if (name.includes('尾')){
+      const mat = new THREE.MeshPhysicalMaterial({
+        color: 0xffffff, roughness: 0.73, metalness: 0.0,
+        bumpMap: furBumpTex, bumpScale: 0.45,
+        sheen: 0.8, sheenRoughness: 0.75, sheenColor: new THREE.Color(0xffeedd)
+      });
+      o.material = patchPlainMaterial(mat, U);
+      p.tail = o;
+    } else if (name.includes('脚')){
+      o.material = new THREE.MeshStandardMaterial({ color: 0xbfa98f, roughness: 0.62, metalness: 0.0 });
+      p.feet = o;
+    }
+  });
+  return p;
+}
+
+/* 翅膀/尾羽的铰链枢轴（rootObj 是该鹦鹉自己的根节点） */
+function makePivot(mesh, mode, rootObj){
+  const b = new THREE.Box3().setFromObject(mesh);
+  const c = b.getCenter(new THREE.Vector3());
+  const p = new THREE.Vector3();
+  if (mode === 'wing'){
+    p.set(c.x - (b.max.x - b.min.x) * 0.06, b.max.y - (b.max.y - b.min.y) * 0.12, c.z);
+  } else {
+    p.set(b.max.x, c.y, c.z);
+  }
+  const g = new THREE.Group();
+  g.position.copy(rootObj.worldToLocal(p.clone()));
+  rootObj.add(g);
+  g.updateMatrixWorld(true);
+  g.attach(mesh);
+  return { group: g, zSign: Math.sign(c.z) || 1 };
+}
+
+/* 头顶的名字牌 */
+function makeLabel(text){
+  const c = document.createElement('canvas');
+  c.width = 160; c.height = 64;
+  const g = c.getContext('2d');
+  g.fillStyle = 'rgba(12,15,13,0.62)';
+  const r = 16;
+  g.beginPath();
+  g.moveTo(r, 4); g.arcTo(156, 4, 156, 60, r); g.arcTo(156, 60, 4, 60, r);
+  g.arcTo(4, 60, 4, 4, r); g.arcTo(4, 4, 156, 4, r); g.closePath(); g.fill();
+  g.font = '600 30px "Segoe UI","PingFang SC","Microsoft YaHei",sans-serif';
+  g.textAlign = 'center'; g.textBaseline = 'middle';
+  g.fillStyle = '#f2ede0';
+  g.fillText(text, 80, 34);
+  const tex = new THREE.CanvasTexture(c);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  const spr = new THREE.Sprite(new THREE.SpriteMaterial({ map: tex, transparent: true, depthTest: false }));
+  spr.scale.set(0.95, 0.38, 1);
+  spr.renderOrder = 5;
+  return spr;
+}
+
+function setRemotePalette(r, colors){
+  for (const k of PART_KEYS){
+    const hex = colors && colors[k];
+    if (hex) r.colT[k].set(hex);
+  }
+}
+
+function addRemoteParrot(user){
+  if (!protoClone || !ready) return null;
+  const U = makeRemoteUniforms();
+  const cloneRoot = protoClone.clone(true);
+  const rparts = dressParrot(cloneRoot, U);
+  const grp = new THREE.Group();
+  grp.add(cloneRoot);
+  if (modelCenter){
+    cloneRoot.position.x -= modelCenter.x;
+    cloneRoot.position.z -= modelCenter.z;
+  }
+  const sprite = makeLabel(user.uid);
+  sprite.position.set(0, modelTopY + 0.5, 0);
+  grp.add(sprite);
+  scene.add(grp);
+  const r = {
+    uid: user.uid, rig: grp, U, parts: rparts, sprite, slot: REMOTE_SLOTS[0],
+    wingPivots: rparts.wings.map((w) => makePivot(w, 'wing', cloneRoot)),
+    tailPivot: rparts.tail ? makePivot(rparts.tail, 'tail', cloneRoot) : null,
+    col: {}, colT: {},
+    motion: { yaw:{v:0,d:0}, pitch:{v:0,d:0}, roll:{v:0,d:0}, lift:{v:0,d:0}, wing:{v:0,d:0}, tail:{v:0,d:0} },
+    aim: { yaw:0, pitch:0, roll:0, lift:0, wing:0, tail:0 },
+    bobTimer: 0, bobPhase: 0, flutterTimer: 0, preenTimer: 0,
+    flight: null,
+    nextEvent: rand(0.5, 2.5), phase: rand(0, Math.PI * 2)
+  };
+  for (const k of PART_KEYS){
+    r.col[k] = new THREE.Color(DEFAULT_PALETTE[k]);
+    r.colT[k] = new THREE.Color(DEFAULT_PALETTE[k]);
+  }
+  setRemotePalette(r, user.colors);
+  remotes.push(r);
+  layoutRemotes();
+  return r;
+}
+
+function removeRemoteParrot(r){
+  scene.remove(r.rig);
+  r.rig.traverse((o) => {
+    if (o.isSprite && o.material.map) o.material.map.dispose();
+    if (o.isMesh && o.material) o.material.dispose();
+  });
+}
+
+/* 给每只远处的鹦鹉分配远处槽位；被拜访的那只由 frameVisit / 飞行动画单独管理。
+   keepPos：这只鸟的位置先不动（它马上要起飞，目标位置已写进它的 slot） */
+function layoutRemotes(keepPos){
+  let i = 0;
+  for (const r of remotes){
+    if (r === visitTarget){ i++; continue; }
+    const slot = REMOTE_SLOTS[i % REMOTE_SLOTS.length];
+    i++;
+    r.slot = slot;
+    if (r !== keepPos && !r.flight){   /* 飞行中的鸟由状态机接管位置 */
+      r.rig.position.set(slot.x, 0, slot.z);
+      r.rig.rotation.y = slot.ry;
+    }
+  }
+}
+
+/* presence 名单 → 同步远处鹦鹉（新增/更新颜色/移除离开的） */
+function syncRemotes(users){
+  lastRemoteUsers = users;
+  if (!protoClone || !ready) return;   /* 模型还没加载好，等加载完再 sync */
+  const seen = new Set();
+  for (const u of users){
+    if (!u.uid) continue;
+    seen.add(u.uid);
+    let r = remotes.find((x) => x.uid === u.uid);
+    if (!r){
+      r = addRemoteParrot(u);
+      if (!r) return;
+    } else {
+      setRemotePalette(r, u.colors);
+    }
+  }
+  for (let i = remotes.length - 1; i >= 0; i--){
+    if (!seen.has(remotes[i].uid)){
+      if (visitTarget === remotes[i]){ visitTarget = null; frameCamera(); }
+      removeRemoteParrot(remotes[i]);
+      remotes.splice(i, 1);
+      layoutRemotes();
+    }
+  }
+}
+
+window.addEventListener('parrot-users', (e) => {
+  syncRemotes(Array.isArray(e.detail) ? e.detail : []);
+});
+
+/* 拜访位：与自己的鹦鹉同一 z 平面（同等视距 → 同等大小），按画面宽度落在左侧，两只均匀分布。
+   间距全部按鹦鹉实际尺寸/取景距离的比例算，适配任何大小的模型与窗口 */
+function computeVisitSlot(){
+  const aspect = window.innerWidth / Math.max(1, window.innerHeight);
+  const t = Math.tan(THREE.MathUtils.degToRad(camera.fov) / 2);
+  const dist = (frameInfo && frameInfo.dist) ? frameInfo.dist : 10;
+  const halfW = dist * t * aspect;                      /* z=0 平面处的半视野宽 */
+  const W = frameInfo ? (frameInfo.torso.max.x - frameInfo.torso.min.x) / 2 : halfW * 0.3;
+  /* 中心间距：既保证两只都不出画面（≤ 2*(halfW-W-margin)），又尽量张开（上限 3.4 倍半宽），
+     窄窗口下最多收到近乎贴着（1.9 倍半宽） */
+  const gap = Math.max(1.9 * W, Math.min(3.4 * W, 2 * (halfW - W - 0.02 * dist)));
+  return { x: -gap, z: 0, ry: VISIT_RY };
+}
+
+/* 拜访取景：沿用单人取景的距离（自己鹦鹉大小不变），只把视线中心移到两只鹦鹉的中点 */
+function frameVisit(){
+  frameCamera();
+  if (!visitTarget || !frameInfo) return;
+  const slot = computeVisitSlot();
+  visitTarget.slot = slot;
+  if (!visitTarget.flight){
+    visitTarget.rig.position.set(slot.x, 0, slot.z);
+    visitTarget.rig.rotation.y = slot.ry;
+  }
+  const anchorX = frameInfo.head.x * 0.8;
+  const mid = (anchorX + slot.x) / 2;
+  camera.position.x = mid;
+  camera.lookAt(mid, camera.position.y, 0);
+  camera.updateProjectionMatrix();
+}
+
+/* 起飞：mode='visit' 飞到拜访位，mode='away' 飞回远处槽位（目标位置实时读 r.slot） */
+function startFlight(r, mode){
+  const p = r.rig.position;
+  const d = Math.hypot(p.x - r.slot.x, p.z - r.slot.z);
+  const dist = (frameInfo && frameInfo.dist) ? frameInfo.dist : 10;
+  r.flight = {
+    t: 0,
+    dur: mode === 'visit' ? Math.min(2.6, 1.0 + d * 0.05) : Math.min(2.0, 0.9 + d * 0.05),
+    from: { x: p.x, y: p.y, z: p.z, ry: r.rig.rotation.y },
+    arc: Math.min(0.3 * dist, 1.5 + d * 0.06)    /* 弧线高度随飞行距离与场景尺度缩放 */
+  };
+  r.bobTimer = 0; r.flutterTimer = 0; r.preenTimer = 0;
+}
+
+/* 拜访模式：对方的鹦鹉以同等大小飞进画面，落在自己鹦鹉旁边 */
+window.addEventListener('visit-user', (e) => {
+  const uid = e.detail && e.detail.uid;
+  if (!uid || !ready){
+    const leaving = visitTarget;
+    visitTarget = null;
+    layoutRemotes(leaving);              /* 离开者分回远处槽位，位置暂不动 */
+    if (leaving && ready) startFlight(leaving, 'away');
+    if (ready) frameCamera();
+    return;
+  }
+  const r = remotes.find((x) => x.uid === uid);
+  if (!r) return;
+  const leaving = (visitTarget && visitTarget !== r) ? visitTarget : null;
+  visitTarget = r;
+  layoutRemotes(leaving);
+  frameVisit();                          /* 取景 + 算出拜访位（写入 r.slot） */
+  if (leaving) startFlight(leaving, 'away');
+  startFlight(r, 'visit');
+});
+
+/* 远处鹦鹉的轻量行为：环顾、点头、抖翅、偶尔梳理 */
+function scheduleRemote(r, t, dt){
+  if (r.bobTimer > 0){
+    r.bobTimer -= dt;
+    r.bobPhase += dt * 16;
+    r.aim.lift = 0.05 * Math.sin(r.bobPhase) * Math.min(1, r.bobTimer * 3);
+    return;
+  }
+  if (r.flutterTimer > 0){
+    r.flutterTimer -= dt;
+    const k = Math.min(1, r.flutterTimer * 2.6);
+    r.aim.wing = 0.34 * Math.sin(r.flutterTimer * 40) * k;
+    r.aim.lift = 0.018 * Math.sin(r.flutterTimer * 21) * k;
+    if (r.flutterTimer <= 0) r.aim.wing = 0;
+    return;
+  }
+  if (r.preenTimer > 0){
+    r.preenTimer -= dt;
+    r.aim.pitch = -0.3; r.aim.roll = 0.14; r.aim.yaw = 0.5;
+    return;
+  }
+  if (t < r.nextEvent) return;
+  const roll = Math.random();
+  if (roll < 0.42){
+    r.aim.yaw = rand(-0.4, 0.4);
+    r.aim.pitch = rand(-0.08, 0.1);
+    r.aim.roll = rand(-0.09, 0.09);
+    r.nextEvent = t + rand(0.8, 2.4);
+  } else if (roll < 0.62){
+    r.bobTimer = rand(0.5, 1.0); r.bobPhase = 0;
+    r.nextEvent = t + r.bobTimer + rand(0.5, 1.5);
+  } else if (roll < 0.78){
+    r.flutterTimer = rand(0.3, 0.55);
+    r.nextEvent = t + r.flutterTimer + rand(1.8, 3.8);
+  } else if (roll < 0.9){
+    r.aim.tail = rand(-0.08, 0.1);
+    r.nextEvent = t + rand(0.4, 0.7);
+    setTimeout(() => { r.aim.tail *= 0.2; }, 300);
+  } else {
+    r.preenTimer = rand(0.6, 1.0);
+    r.nextEvent = t + r.preenTimer + rand(0.6, 1.6);
+  }
+}
+
+function updateRemote(r, t, dt){
+  if (r.flight){
+    /* 飞行中：位置沿弧线插值，翅膀持续扑动，不做地面小动作 */
+    const f = r.flight;
+    f.t += dt;
+    const p = Math.min(1, f.t / f.dur);
+    const e = p * p * (3 - 2 * p);       /* smoothstep 起飞/降落都平滑 */
+    const to = r.slot;
+    r.rig.position.x = f.from.x + (to.x - f.from.x) * e;
+    r.rig.position.z = f.from.z + (to.z - f.from.z) * e;
+    r.rig.position.y = f.from.y * (1 - e) + Math.sin(Math.PI * p) * f.arc;
+    let dyaw = to.ry - f.from.ry;
+    dyaw = Math.atan2(Math.sin(dyaw), Math.cos(dyaw));   /* 朝向走最短角差 */
+    r.rig.rotation.y = f.from.ry + dyaw * e;
+    r.rig.rotation.z = Math.sin(t * 1.9) * 0.07;         /* 飞行中轻微侧倾 */
+    r.aim.wing = 0.62 * Math.sin(f.t * 21);              /* 扑翅 */
+    r.aim.lift = 0;
+    r.aim.yaw = 0; r.aim.pitch = 0.12; r.aim.roll = 0;
+    if (p >= 1){
+      r.flight = null;
+      r.rig.position.set(to.x, 0, to.z);
+      r.rig.rotation.y = to.ry;
+      r.rig.rotation.z = 0;
+      r.bobTimer = 0.55; r.bobPhase = 0;                 /* 落地缓冲 */
+    }
+  } else {
+    scheduleRemote(r, t, dt);
+    if (r === visitTarget){
+      /* 拜访时对方的头转向自己的鹦鹉 */
+      r.aim.yaw = r.aim.yaw * 0.4 + REMOTE_HEAD_TOWARD;
+      r.aim.pitch *= 0.5;
+    }
+  }
+  r.U.uYaw.value = stepSpring(r.motion.yaw, r.aim.yaw + Math.sin(t * 0.7 + r.phase) * 0.05, 130, 16, dt);
+  r.U.uPitch.value = stepSpring(r.motion.pitch, r.aim.pitch, 130, 16, dt);
+  r.U.uRoll.value = stepSpring(r.motion.roll, r.aim.roll, 120, 16, dt);
+  r.U.uLift.value = stepSpring(r.motion.lift, r.aim.lift + Math.sin(t * 2.0 + r.phase) * 0.005, 160, 18, dt);
+  const wing = stepSpring(r.motion.wing, r.aim.wing, 130, 16, dt);
+  for (const wp of r.wingPivots){
+    wp.group.rotation.x = -wing * wp.zSign;
+    wp.group.rotation.z = wing * 0.12 * wp.zSign;
+  }
+  const tail = stepSpring(r.motion.tail, r.aim.tail, 130, 16, dt);
+  if (r.tailPivot){
+    r.tailPivot.group.rotation.z = -tail;
+    r.tailPivot.group.rotation.y = tail * 0.25;
+  }
+  const k = 1 - Math.pow(0.002, dt);
+  for (const key of PART_KEYS) r.col[key].lerp(r.colT[key], k);
+  r.U.uColorBody.value.copy(r.col.body);
+  r.U.uColorHead.value.copy(r.col.head);
+  r.U.uColorCheek.value.copy(r.col.cheek);
+  for (const w of r.parts.wings) w.material.color.copy(r.col.wing);
+  if (r.parts.tail) r.parts.tail.material.color.copy(r.col.tail);
+  if (r.parts.feet) r.parts.feet.material.color.copy(r.col.body).multiplyScalar(0.85);
+  if (r.flight) return;                  /* 飞行中的位置朝向已在上面设置 */
+  r.rig.rotation.y = r.slot.ry + Math.sin(t * 0.5 + r.phase) * 0.05;
+  r.rig.rotation.z = Math.sin(t * 0.63 + r.phase) * 0.012;
+  r.rig.position.y = Math.sin(t * 1.3 + r.phase) * 0.012;
+}
+
+const loader = new GLTFLoader();
+loader.load('./parrot.glb', (gltf) => {
+  const root = gltf.scene;
+  protoClone = root.clone(true);   /* 留一份原始克隆，给远处访客的鹦鹉用 */
+  birdRoot.add(root);
+
+  /* 从身体贴图先建一份眼/喙/腮红保护遮罩，所有鹦鹉共用 */
+  root.traverse((o) => {
+    if (o.isMesh && (o.name || '').includes('鸟整体') && o.material && o.material.map && o.material.map.image){
+      if (!sharedRegionMask){
+        sharedRegionMask = buildRegionMask(o.material.map.image);
+        sharedRegionMask.flipY = o.material.map.flipY;
+      }
+    }
+  });
+  headUniforms.uRegionMask.value = sharedRegionMask;
+
+  Object.assign(parts, dressParrot(root, headUniforms));
+
+  /* orient: the model faces +X, turn it towards the camera with a slight 3/4 tilt */
+  rig.rotation.y = -Math.PI / 2 + THREE.MathUtils.degToRad(28);
+
+  /* centre horizontally, then frame the upper body */
+  scene.updateMatrixWorld(true);
+  let box = new THREE.Box3().setFromObject(rig);
+  const center = box.getCenter(new THREE.Vector3());
+  rig.position.x -= center.x;
+  rig.position.z -= center.z;
+  modelCenter = center.clone();
+  scene.updateMatrixWorld(true);
+
+  /* 图案密度按模型实际尺寸算：整个上身大约铺 2.2 个纹理周期，避免因模型大小不同而糊成一片 */
+  const bodySize = box.getSize(new THREE.Vector3());
+  headUniforms.uPatternScale.value = 2.2 / Math.max(bodySize.y, 1e-3);
+
+  /* wing / tail hinges so they can move like real limbs */
+  parts.wingPivots = parts.wings.map((w) => makePivot(w, 'wing', root));
+  if (parts.tail) parts.tailPivot = makePivot(parts.tail, 'tail', root);
+
+  box = new THREE.Box3().setFromObject(rig);
+  modelTopY = box.max.y;
+  fitCamera();
+  ready = true;
+  syncRemotes(lastRemoteUsers);   /* 加载完成前就上线的朋友，现在补建他们的鹦鹉 */
+  setTimeout(reportPalette, 1600);
+}, undefined, (err) => {
+  console.error(err);
+});
+
+/* ---------------------------------------------------------------- framing */
+let frameInfo = null;
+
+function fitCamera(){
+  scene.updateMatrixWorld(true);
+  const full = new THREE.Box3().setFromObject(rig);
+
+  /* the torso (body + wings) drives the horizontal framing, the tail is ignored */
+  const torso = new THREE.Box3();
+  const addBox = (o) => { if (o) torso.union(new THREE.Box3().setFromObject(o)); };
+  addBox(parts.body);
+  for (const w of parts.wings) addBox(w);
+
+  /* true centre of the head, so the bird is not pushed sideways by its tail */
+  const pos = parts.body.geometry.attributes.position;
+  const v = new THREE.Vector3();
+  let hx = 0, hy = 0, hz = 0, n = 0;
+  for (let i = 0; i < pos.count; i++){
+    v.fromBufferAttribute(pos, i);
+    if (v.y > 0.70){ v.applyMatrix4(parts.body.matrixWorld); hx += v.x; hy += v.y; hz += v.z; n++; }
+  }
+  const head = n ? new THREE.Vector3(hx / n, hy / n, hz / n) : torso.getCenter(new THREE.Vector3());
+
+  frameInfo = { torso, head, top: full.max.y, bottom: full.min.y, height: full.max.y - full.min.y };
+  updateParrotCollider();   /* 文字与鹦鹉碰撞用的椭球碰撞体 */
+  frameCamera();
+  buildRemoteSlots();   /* 拿到单人取景距离后，按比例摆放远处鹦鹉的槽位 */
+}
+
+function frameCamera(){
+  if (!frameInfo) return;
+  const aspect = window.innerWidth / Math.max(1, window.innerHeight);
+  camera.aspect = aspect;
+
+  const t = Math.tan(THREE.MathUtils.degToRad(camera.fov) / 2);
+  const H = frameInfo.height;
+  const air = H * 0.035;
+  const top = frameInfo.top + air;
+  const bottom = top - H * 0.74;          /* upper body only: the legs fall out of frame */
+  const ty = (top + bottom) / 2;
+  const anchorX = frameInfo.head.x * 0.8;
+  const b = frameInfo.torso;
+
+  let dist = 0;
+  for (const x of [b.min.x, b.max.x]){
+    for (const y of [top, bottom]){
+      for (const z of [b.min.z, b.max.z]){
+        const needV = Math.abs(y - ty) / t;
+        const needH = Math.abs(x - anchorX) / (t * aspect);
+        dist = Math.max(dist, z + Math.max(needV, needH));
+      }
+    }
+  }
+  dist *= 1.03;
+  frameInfo.dist = dist;                  /* 拜访取景复用这个距离，保证两鸟同大小 */
+
+  camera.position.set(anchorX, ty, dist);
+  camera.lookAt(anchorX, ty, 0);
+  camera.updateProjectionMatrix();
+}
+
+/* ---------------------------------------------------------------- behaviour */
+const motion = {
+  yaw:{ v:0, d:0 }, pitch:{ v:0, d:0 }, roll:{ v:0, d:0 }, lift:{ v:0, d:0 },
+  wing:{ v:0, d:0 }, tail:{ v:0, d:0 },
+  bodyYaw:{ v:0, d:0 }, bodyLean:{ v:0, d:0 }
+};
+const aim = { yaw:0, pitch:0, roll:0, lift:0, wing:0, tail:0 };
+
+let pointerX = 0, pointerY = 0, pointerX0 = 0, pointerY0 = 0;
+window.addEventListener('pointermove', (e) => {
+  pointerX = (e.clientX / window.innerWidth) * 2 - 1;
+  pointerY = (e.clientY / window.innerHeight) * 2 - 1;
+});
+
+let nextEvent = 0.8;
+let bobTimer = 0, bobPhase = 0;
+let flutterTimer = 0;
+let preenTimer = 0;
+const rand = (a, b) => a + Math.random() * (b - a);
+
+window.addEventListener('parrot-message', () => {
+  if (!ready) return;
+  flutterTimer = Math.max(flutterTimer, 0.45);
+  bobTimer = Math.max(bobTimer, 0.3);
+  aim.roll = 0.16;
+  aim.tail = 0.1;
+  if (visitTarget){
+    /* 拜访时收到消息，两只鹦鹉一齐扑翅 */
+    visitTarget.flutterTimer = Math.max(visitTarget.flutterTimer, 0.45);
+    visitTarget.aim.tail = 0.1;
+  }
+});
+
+/* ---- 收到的话：文字是有厚度的实心 3D 实体（厚度约半个字高，像实心字块），
+   从鹦鹉左右两侧跳出、空中正面朝向相机，受重力落到真实地面 y=0；
+   触地后像实体积木一样翻滚，最后以贴面的轴向姿态（立着或平躺）一块块码在一起，不留空隙 ---- */
+const speeches = [];
+const SPEECH_TTL = 60;                    /* 每条文字在地面停留的时间（秒），留足阅读时间 */
+const SPEECH_MAX = 30;                    /* 同时最多保留的文字数，超出移除最旧的 */
+const SPEECH_GRAVITY = 6, SPEECH_BOUNCE = 0.42;
+const SPEECH_THICK_RATIO = 0.5;           /* 文字厚度 = 字高 × 0.5：有实打实的体积 */
+const speechFontBody = '500 64px "Helvetica Neue","Segoe UI","PingFang SC","Microsoft YaHei",sans-serif';
+let speechSide = 1;                       /* 左右两侧轮流出现 */
+
+const _spMat = new THREE.Matrix4();
+const _spQ = new THREE.Quaternion();
+const _spV = new THREE.Vector3();
+const _spV2 = new THREE.Vector3();
+const _spUp = new THREE.Vector3();
+const _spY = new THREE.Vector3(0, 1, 0);
+
+/* 按当前朝向算出世界轴包围盒的半尺寸（ex, ey, ez），用于不穿模的堆叠支撑 */
+function updateSpeechExtents(s){
+  _spMat.makeRotationFromQuaternion(s.quat);
+  const e = _spMat.elements;
+  s.ex = s.hx * Math.abs(e[0]) + s.hy * Math.abs(e[4]) + s.hz * Math.abs(e[8]);
+  s.ey = s.hx * Math.abs(e[1]) + s.hy * Math.abs(e[5]) + s.hz * Math.abs(e[9]);
+  s.ez = s.hx * Math.abs(e[2]) + s.hy * Math.abs(e[6]) + s.hz * Math.abs(e[10]);
+}
+/* 堆积支撑：已落定文字在 (x, z) 处能托住新文字的最高顶面（无则返回地面 0）。
+   碰撞范围严格按实际体积（ez）算，堆起来严丝合缝不留空隙 */
+function speechSupport(s, x, z){
+  let top = 0;
+  for (const o of speeches){
+    if (o === s || !o.settled || o.y >= s.y) continue;
+    if (Math.abs(x - o.x) >= s.ex + o.ex) continue;
+    if (Math.abs(z - o.z) >= s.ez + o.ez) continue;
+    const t = o.y + o.ey;
+    if (t > top) top = t;
+  }
+  return top;
+}
+
+/* 某块积木消失后，检查上方是否悬空：悬空的重新落下，保持堆积关系 */
+function resettleSpeeches(){
+  const settled = speeches.filter((s) => s.settled).sort((a, b) => a.y - b.y);
+  for (const s of settled){
+    const support = speechSupport(s, s.x, s.z);
+    if (s.y - s.ey > support + 0.01){
+      s.settled = false;
+      s.vy = 0; s.vx = 0; s.vz = 0;
+    }
+  }
+}
+
+/* 鹦鹉的碰撞体：用椭球近似身体（躯干包围盒），文字撞上去会被弹开/滑开，不会穿过 */
+let parrotCollider = null;
+function updateParrotCollider(){
+  if (!frameInfo) return;
+  const b = frameInfo.torso;
+  const c = b.getCenter(new THREE.Vector3());
+  parrotCollider = {
+    x: c.x, y: c.y, z: c.z,
+    rx: (b.max.x - b.min.x) * 0.46,
+    ry: (b.max.y - b.min.y) * 0.48,
+    rz: (b.max.z - b.min.z) * 0.46
+  };
+}
+function collideParrot(s){
+  if (!parrotCollider) return false;
+  const P = parrotCollider;
+  const rx = P.rx + s.ex, ry = P.ry + s.ey, rz = P.rz + s.ez;
+  const dx = (s.x - P.x) / rx, dy = (s.y - P.y) / ry, dz = (s.z - P.z) / rz;
+  const d2 = dx * dx + dy * dy + dz * dz;
+  if (d2 >= 1) return false;
+  const d = Math.sqrt(d2) || 1e-4;
+  const gx = dx / rx, gy = dy / ry, gz = dz / rz;
+  const gl = Math.hypot(gx, gy, gz) || 1e-4;
+  const ux = gx / gl, uy = gy / gl, uz = gz / gl;
+  const t = (1 - d) / gl;                  /* 沿法线推到椭球表面 */
+  s.x += ux * t; s.y += uy * t; s.z += uz * t;
+  const vn = s.vx * ux + s.vy * uy + s.vz * uz;
+  if (vn < 0){
+    const rest = Math.abs(vn) > 1.2 ? 0.35 : 0;
+    s.vx -= (1 + rest) * vn * ux;
+    s.vy -= (1 + rest) * vn * uy;
+    s.vz -= (1 + rest) * vn * uz;
+    if (rest === 0){ s.vx *= 0.6; s.vz *= 0.6; }
+  }
+  return uy > 0.45;                        /* 落在头顶/背上的顶面接触 */
+}
+
+/* 文字之间的碰撞（AABB）：压到别的文字上就停/弹起，侧面撞到就滑开 */
+function collideSpeeches(s){
+  let landed = false;
+  for (const o of speeches){
+    if (o === s || !o.settled) continue;
+    const ox = s.ex + o.ex - Math.abs(s.x - o.x);
+    if (ox <= 0) continue;
+    const oy = s.ey + o.ey - Math.abs(s.y - o.y);
+    if (oy <= 0) continue;
+    const oz = s.ez + o.ez - Math.abs(s.z - o.z);
+    if (oz <= 0) continue;
+    if (oy <= ox && oy <= oz){
+      if (s.y >= o.y){ s.y += oy; landed = true; }
+      else { s.y -= oy; if (s.vy > 0) s.vy = 0; }
+    } else if (ox <= oz){
+      const dir = s.x >= o.x ? 1 : -1;
+      s.x += dir * ox;
+      if (s.vx * dir < 0) s.vx = -s.vx * 0.35;
+    } else {
+      const dir = s.z >= o.z ? 1 : -1;
+      s.z += dir * oz;
+      if (s.vz * dir < 0) s.vz = -s.vz * 0.35;
+    }
+  }
+  return landed;
+}
+
+/* 停稳时把姿态吸附到贴面的轴向：要么立着（字面竖直，只留水平朝向），
+   要么平躺（字面朝上/朝下），这样每块都整面贴合，堆起来不留楔形空隙 */
+function snapSpeechAxis(s){
+  /* 世界竖直方向在文字局部坐标里的方向 */
+  _spV2.set(0, 1, 0).applyQuaternion(_spQ.copy(s.quat).invert());
+  if (Math.abs(_spV2.z) >= Math.abs(_spV2.y)){
+    _spV.set(0, 0, Math.sign(_spV2.z) || 1);        /* 平躺：局部 Z 轴朝上 */
+  } else {
+    _spV.set(0, Math.sign(_spV2.y) || 1, 0);        /* 立着：局部 Y 轴朝上 */
+  }
+  _spUp.copy(_spV).applyQuaternion(s.quat).normalize();
+  _spQ.setFromUnitVectors(_spUp, _spY);             /* 最短弧把它转到世界 +Y，保留水平朝向 */
+  s.quat.premultiply(_spQ).normalize();
+}
+
+/* 停稳：吸附成贴面姿态后垫回支撑面/地面，不留缝也不压进去 */
+function settleSpeech(s){
+  snapSpeechAxis(s);
+  updateSpeechExtents(s);
+  const sup = speechSupport(s, s.x, s.z);
+  if (s.y - s.ey < sup) s.y = sup + s.ey;
+  if (s.y - s.ey < 0) s.y = s.ey;
+  s.vy = s.vx = s.vz = 0;
+  s.angVel.set(0, 0, 0);
+  s.settled = true;
+}
+
+function disposeSpeech(s){
+  if (!s) return;
+  scene.remove(s.mesh);
+  s.mesh.geometry.dispose();
+  s.mat.dispose();
+}
+
+/* 从文字画布提取字形轮廓（marching squares），挤出成有真实厚度的实心 3D 文字几何体 */
+function buildExtrudedText(cv, worldH, thick){
+  const W = cv.width, H = cv.height;
+  const data = cv.getContext('2d').getImageData(0, 0, W, H).data;
+  const th = 128;
+  const val = (x, y) => (x < 0 || y < 0 || x >= W || y >= H) ? 0 : data[(y * W + x) * 4 + 3];
+  const segs = [];
+  for (let y = -1; y < H; y++){
+    for (let x = -1; x < W; x++){
+      const a = val(x, y), b = val(x + 1, y), c = val(x + 1, y + 1), d = val(x, y + 1);
+      const idx = (a > th ? 1 : 0) | (b > th ? 2 : 0) | (c > th ? 4 : 0) | (d > th ? 8 : 0);
+      if (idx === 0 || idx === 15) continue;
+      const top = [x + (th - a) / (b - a), y];
+      const right = [x + 1, y + (th - b) / (c - b)];
+      const bottom = [x + (th - d) / (c - d), y + 1];
+      const left = [x, y + (th - a) / (d - a)];
+      const add = (p, q) => segs.push([p, q]);
+      switch (idx){
+        case 1: case 14: add(left, top); break;
+        case 2: case 13: add(top, right); break;
+        case 3: case 12: add(left, right); break;
+        case 4: case 11: add(right, bottom); break;
+        case 5: add(left, top); add(right, bottom); break;
+        case 6: case 9: add(top, bottom); break;
+        case 7: case 8: add(left, bottom); break;
+        case 10: add(top, right); add(left, bottom); break;
+        default: break;
+      }
+    }
+  }
+  /* 端点量化成 key，把线段连成闭合环 */
+  const key = (p) => Math.round(p[0] * 50) + ',' + Math.round(p[1] * 50);
+  const adj = new Map();
+  for (let i = 0; i < segs.length; i++){
+    for (const p of segs[i]){
+      const k = key(p);
+      let arr = adj.get(k);
+      if (!arr){ arr = []; adj.set(k, arr); }
+      arr.push(i);
+    }
+  }
+  const used = new Uint8Array(segs.length);
+  const rings = [];
+  for (let i = 0; i < segs.length; i++){
+    if (used[i]) continue;
+    const ring = [];
+    let cur = i;
+    while (cur >= 0 && !used[cur]){
+      used[cur] = 1;
+      const p = segs[cur][0], q = segs[cur][1];
+      ring.push(p);
+      const k = key(q);
+      const arr = adj.get(k) || [];
+      let nxt = -1;
+      for (const j of arr){ if (!used[j]){ nxt = j; break; } }
+      if (nxt >= 0 && key(segs[nxt][0]) !== k) segs[nxt] = [segs[nxt][1], segs[nxt][0]];
+      cur = nxt;
+    }
+    if (ring.length >= 3) rings.push(ring);
+  }
+  /* 按包含关系区分外轮廓与孔洞（口、日 等字的内孔） */
+  const areaOf = (r) => {
+    let s = 0;
+    for (let i = 0; i < r.length; i++){
+      const a = r[i], b = r[(i + 1) % r.length];
+      s += a[0] * b[1] - b[0] * a[1];
+    }
+    return Math.abs(s / 2);
+  };
+  const inRing = (r, px, py) => {
+    let inside = false;
+    for (let i = 0, j = r.length - 1; i < r.length; j = i++){
+      const xi = r[i][0], yi = r[i][1], xj = r[j][0], yj = r[j][1];
+      if (((yi > py) !== (yj > py)) && (px < (xj - xi) * (py - yi) / (yj - yi) + xi)) inside = !inside;
+    }
+    return inside;
+  };
+  const info = rings.map((r, i) => ({ r, i, area: areaOf(r), parent: -1 }));
+  for (const A of info){
+    let best = -1, bestArea = Infinity;
+    const px = A.r[0][0], py = A.r[0][1];
+    for (const B of info){
+      if (B === A || B.area <= A.area) continue;
+      if (inRing(B.r, px, py) && B.area < bestArea){ bestArea = B.area; best = B.i; }
+    }
+    A.parent = best;
+  }
+  const sc = worldH / H;
+  const toWorld = (p) => new THREE.Vector2((p[0] - W / 2) * sc, (H / 2 - p[1]) * sc);
+  const shapes = [];
+  const shapeByRing = new Map();
+  for (const A of info){
+    if (A.parent >= 0) continue;
+    const sh = new THREE.Shape(A.r.map(toWorld));
+    shapes.push(sh);
+    shapeByRing.set(A.i, sh);
+  }
+  for (const A of info){
+    if (A.parent < 0) continue;
+    const sh = shapeByRing.get(A.parent);
+    if (sh) sh.holes.push(new THREE.Path(A.r.map(toWorld)));
+  }
+  if (!shapes.length) return new THREE.BufferGeometry();
+  const geo = new THREE.ExtrudeGeometry(shapes, { depth: thick, bevelEnabled: false, curveSegments: 1 });
+  geo.translate(0, 0, -thick / 2);
+  return geo;
+}
+
+/* origin 省略 = 自己的鹦鹉（从自己头侧跳出）；给定 {x, z} = 那只鹦鹉所在的位置（远端鹦鹉开口） */
+function showSpeech(text, origin){
+  const top = frameInfo ? frameInfo.top + frameInfo.height * 0.035 : 7;
+  const head = frameInfo ? frameInfo.head : new THREE.Vector3(0, 5.4, 0);
+  const torsoHalfW = frameInfo ? (frameInfo.torso.max.x - frameInfo.torso.min.x) * 0.5 : 1.6;
+  const aspect = window.innerWidth / Math.max(1, window.innerHeight);
+  const halfW = (frameInfo && frameInfo.dist ? frameInfo.dist : 19)
+    * Math.tan(THREE.MathUtils.degToRad(camera.fov) / 2) * aspect;
+
+  /* 中文按字断行：正文最多 5 行（超出截断）。一行几个字按画面宽度自适应：
+     宽窗口 10 个字；窄窗口收窄行宽，保证整块文字能放到鹦鹉身侧。只显示正文，不带任何提示语 */
+  const probe = document.createElement('canvas').getContext('2d');
+  probe.font = speechFontBody;
+  const charW = Math.max(1, probe.measureText('国').width);
+  const sideRoomPx = (halfW - torsoHalfW - 0.35) / 0.0056 - 72;   /* 身体一侧可用宽度（像素） */
+  const perLine = Math.max(4, Math.min(10, Math.floor(sideRoomPx / charW)));
+  const chars = [...text];
+  const rows = [];
+  for (let i = 0; i < chars.length && rows.length < 5; i += perLine){
+    let row = chars.slice(i, i + perLine).join('');
+    if (i + perLine < chars.length && rows.length === 4) row += '…';
+    rows.push(row);
+  }
+  const cv = document.createElement('canvas');
+  let c = cv.getContext('2d');
+  c.font = speechFontBody;
+  const w = Math.max(...rows.map((r) => c.measureText(r).width));
+  const pad = 36, lineH = 88;
+  cv.width = Math.ceil(w) + pad * 2;
+  cv.height = Math.ceil(rows.length * lineH + pad);
+  c = cv.getContext('2d');
+  c.clearRect(0, 0, cv.width, cv.height);
+  /* 透明底、无柔晕：只有文字本身 */
+  let y = pad + 40;
+  c.font = speechFontBody; c.fillStyle = '#26261f';
+  for (const r of rows){ c.fillText(r, pad, y); y += lineH; }
+
+  const h = cv.height * 0.0056;             /* 字号放大：行高 88px ≈ 0.49 世界单位 */
+  const sw = h * cv.width / cv.height;
+  const thick = h * SPEECH_THICK_RATIO;     /* 厚度与字高成比例：实心字块的体积 */
+
+  /* 实心挤出几何体：正面/背面/侧面都是实体，用受光材质（有明暗与背光面），与鹦鹉处于同一 3D 空间、互相遮挡 */
+  const mat = new THREE.MeshStandardMaterial({
+    color: 0x2e2e27, roughness: 0.52, metalness: 0.12,
+    transparent: true, side: THREE.DoubleSide
+  });
+  const mesh = new THREE.Mesh(buildExtrudedText(cv, h, thick), mat);
+
+  /* 从鹦鹉左右两侧跳出（左右轮流），整块落在身体外侧，落到它身侧脚下的真实地面 y=0 */
+  const sideOff = torsoHalfW + sw * 0.5 + 0.25;   /* 整块文字都在鹦鹉身体外侧 */
+  const ox = origin ? origin.x : head.x;
+  const oz = origin ? origin.z : 0;
+  const side = (speechSide = -speechSide);
+  const xMax = origin ? Infinity : camera.position.x + halfW - sw * 0.5 - 0.35;
+  const xMin = origin ? -Infinity : camera.position.x - halfW + sw * 0.5 + 0.35;
+  /* 侧边落点：尽量不出画，但宁可被窗口边缘裁掉一点，也不往回收进鹦鹉身上 */
+  const place = (off) => {
+    const want = ox + side * off;
+    if (origin) return want;
+    const inner = ox + side * (torsoHalfW + sw * 0.5 + 0.1);
+    return side > 0 ? Math.max(Math.min(want, xMax), inner) : Math.min(Math.max(want, xMin), inner);
+  };
+  const x0 = place(sideOff);
+  const y0 = top - h * 0.5 - 0.15;
+  const restY = h * 0.5;                    /* 竖立触地时中心高度 = 半个字高 */
+  const targetX = place(sideOff + rand(0, 0.5));
+  const targetZ = oz + rand(0.1, 0.9);
+  const z0 = oz + rand(0.1, 0.6);
+
+  /* 初速度按落体时间反推水平速度，落点刚好在目标位置 */
+  const vy0 = 1.8;
+  const tFall = (vy0 + Math.sqrt(vy0 * vy0 + 2 * SPEECH_GRAVITY * Math.max(0.1, y0 - restY))) / SPEECH_GRAVITY;
+
+  const s = {
+    mesh, mat, sw, h,
+    hx: sw * 0.5, hy: h * 0.5, hz: thick * 0.5,
+    ex: sw * 0.5, ey: h * 0.5, ez: thick * 0.5,
+    xMax,
+    x: x0, y: y0, z: z0,
+    vx: (targetX - x0) / tFall, vy: vy0, vz: (targetZ - z0) / tFall,
+    quat: new THREE.Quaternion(), angVel: new THREE.Vector3(), tumbling: false,
+    life: 0, settled: false
+  };
+  mesh.position.set(s.x, s.y, s.z);
+  scene.add(mesh);
+  speeches.push(s);
+  if (speeches.length > SPEECH_MAX){
+    disposeSpeech(speeches.shift());
+    resettleSpeeches();
+  }
+}
+
+window.addEventListener('parrot-received', (e) => {
+  const d = e.detail || {};
+  if (d.text) showSpeech(d.text);
+});
+
+/* 别的访客的鹦鹉收到文字：在它所在的位置也掉出一块小字（与它的鹦鹉同比例，很远所以很小） */
+window.addEventListener('parrot-remote-speak', (e) => {
+  const d = e.detail || {};
+  if (!d.text || !d.uid) return;
+  const r = remotes.find((x) => x.uid === d.uid);
+  if (!r) return;
+  const p = r.rig.position;
+  r.flutterTimer = Math.max(r.flutterTimer, 0.45);
+  r.bobTimer = Math.max(r.bobTimer, 0.3);
+  showSpeech(d.text, { x: p.x, z: p.z });
+});
+
+/* tapping the bird makes it shuffle its wings, like a startled parrot.
+   点击画面即开始/重新采样：每秒一次共十次，取出现频率最高的颜色，随后自动关摄像头 */
+window.addEventListener('pointerdown', (e) => {
+  if (!ready || e.target !== canvas) return;
+  if (!sampling) startSampleRound();   /* 采样进行中再点只扑翅，不重置轮次 */
+  flutterTimer = Math.max(flutterTimer, 0.5);
+  bobTimer = Math.max(bobTimer, 0.22);
+  aim.tail = 0.12;
+});
+
+function scheduleBehaviour(t, dt){
+  if (bobTimer > 0){
+    bobTimer -= dt;
+    bobPhase += dt * 17.5;
+    aim.lift = 0.052 * Math.sin(bobPhase) * Math.min(1, bobTimer * 3.2);
+    aim.pitch = -0.03 * Math.sin(bobPhase);
+    return;
+  }
+  if (flutterTimer > 0){
+    flutterTimer -= dt;
+    const k = Math.min(1, flutterTimer * 2.6);
+    aim.wing = 0.38 * Math.sin(flutterTimer * 42) * k;
+    aim.lift = 0.02 * Math.sin(flutterTimer * 22) * k;
+    aim.tail = 0.06 * Math.sin(flutterTimer * 30) * k;
+    if (flutterTimer <= 0){ aim.wing = 0; }
+    return;
+  }
+  if (preenTimer > 0){
+    preenTimer -= dt;
+    aim.pitch = -0.34;
+    aim.roll = 0.16;
+    aim.yaw = 0.52;
+    aim.lift = -0.006;
+    return;
+  }
+  if (t < nextEvent) return;
+
+  const r = Math.random();
+  if (r < 0.30){
+    /* quick look-around */
+    aim.yaw = rand(-0.42, 0.42);
+    aim.pitch = rand(-0.09, 0.11);
+    aim.roll = rand(-0.10, 0.10);
+    aim.lift = rand(-0.004, 0.008);
+    nextEvent = t + rand(0.7, 2.1);
+  } else if (r < 0.45){
+    bobTimer = rand(0.55, 1.1); bobPhase = 0; nextEvent = t + bobTimer + rand(0.4, 1.2);
+  } else if (r < 0.58){
+    /* curious head tilt */
+    aim.roll = rand(0.18, 0.4) * (Math.random() < 0.5 ? -1 : 1);
+    aim.yaw = rand(-0.2, 0.2);
+    aim.pitch = rand(-0.06, 0.04);
+    nextEvent = t + rand(0.6, 1.5);
+  } else if (r < 0.70){
+    flutterTimer = rand(0.35, 0.6); nextEvent = t + flutterTimer + rand(1.6, 3.4);
+  } else if (r < 0.82){
+    /* wing shrug + tail flick */
+    aim.wing = rand(0.09, 0.17);
+    aim.tail = rand(-0.08, 0.12);
+    nextEvent = t + rand(0.35, 0.6);
+    setTimeout(() => { aim.wing *= 0.15; aim.tail *= 0.2; }, 320);
+  } else if (r < 0.93){
+    preenTimer = rand(0.7, 1.2);
+    aim.wing = -0.04;
+    nextEvent = t + preenTimer + rand(0.5, 1.4);
+  } else {
+    aim.yaw = rand(-0.7, 0.7);
+    aim.roll = rand(-0.25, 0.25);
+    nextEvent = t + rand(1.0, 2.4);
+  }
+}
+
+function stepSpring(s, target, k, damp, dt){
+  const a = (target - s.v) * k - s.d * damp;
+  s.d += a * dt;
+  s.v += s.d * dt;
+  return s.v;
+}
+
+/* ---------------------------------------------------------------- animation loop */
+const clock = { t: performance.now() };
+let rigBaseY = 0;
+let elapsed = 0;
+
+function tick(){
+  const now = performance.now();
+  const dt = Math.min((now - clock.t) / 1000, 0.05);
+  clock.t = now;
+  elapsed += dt;
+
+  /* --- colour easing --- */
+  for (const k of PART_KEYS) paletteColor[k].lerp(targetColor[k], 1 - Math.pow(0.001, dt));
+  headUniforms.uColorBody.value.copy(paletteColor.body);
+  headUniforms.uColorHead.value.copy(paletteColor.head);
+  headUniforms.uColorCheek.value.copy(paletteColor.cheek);
+  if (parts.wings) for (const w of parts.wings) w.material.color.copy(paletteColor.wing);
+  if (parts.tail) parts.tail.material.color.copy(paletteColor.tail);
+  if (parts.feet) parts.feet.material.color.copy(paletteColor.body).multiplyScalar(0.85);
+
+  if (ready){
+    scheduleBehaviour(elapsed, dt);
+
+    /* 拜访模式：自己的头转向对方，两只鹦鹉偶尔一齐扑翅膀 */
+    if (visitTarget){
+      aim.yaw = aim.yaw * 0.4 + OWN_HEAD_TOWARD;
+      aim.pitch *= 0.5;
+      if (elapsed >= nextInteract){
+        nextInteract = elapsed + rand(3.5, 6.5);
+        flutterTimer = Math.max(flutterTimer, 0.5);
+        visitTarget.flutterTimer = 0.5;
+        visitTarget.aim.tail = 0.12;
+        aim.tail = 0.12;
+      }
+    }
+
+    /* pointer makes the head follow, like a parrot watching movement */
+    pointerX0 += (pointerX - pointerX0) * Math.min(1, dt * 3);
+    pointerY0 += (pointerY - pointerY0) * Math.min(1, dt * 3);
+    const followYaw = THREE.MathUtils.clamp(pointerX0 * 0.26, -0.3, 0.3);
+    const followPitch = THREE.MathUtils.clamp(-pointerY0 * 0.14, -0.14, 0.14);
+
+    const breathe = Math.sin(elapsed * 2.0) * 0.006;
+    const jitter = Math.sin(elapsed * 11.3) * 0.004 + Math.sin(elapsed * 27.7) * 0.002;
+
+    headUniforms.uYaw.value = stepSpring(motion.yaw, aim.yaw + followYaw + jitter, 190, 20, dt);
+    headUniforms.uPitch.value = stepSpring(motion.pitch, aim.pitch + followPitch, 190, 20, dt);
+    headUniforms.uRoll.value = stepSpring(motion.roll, aim.roll, 170, 20, dt);
+    headUniforms.uLift.value = stepSpring(motion.lift, aim.lift + breathe * 0.5, 210, 22, dt);
+
+    const wing = stepSpring(motion.wing, aim.wing, 150, 18, dt);
+    const tail = stepSpring(motion.tail, aim.tail, 150, 18, dt);
+    if (parts.wingPivots){
+      for (const wp of parts.wingPivots){
+        wp.group.rotation.x = -wing * wp.zSign;
+        wp.group.rotation.z = wing * 0.12 * wp.zSign;
+      }
+    }
+    if (parts.tailPivot){
+      parts.tailPivot.group.rotation.z = -tail;
+      parts.tailPivot.group.rotation.y = tail * 0.25;
+    }
+
+    /* whole body: slow breathing sway */
+    const bodyYaw = stepSpring(motion.bodyYaw, Math.sin(elapsed * 0.43) * 0.05 + followYaw * 0.18, 24, 9, dt);
+    rig.rotation.y = -Math.PI / 2 + THREE.MathUtils.degToRad(28) + bodyYaw;
+    rig.rotation.z = Math.sin(elapsed * 0.61) * 0.012 + wing * 0.05;
+    rig.position.y = rigBaseY + Math.sin(elapsed * 1.35) * 0.012 + breathe * 0.6;
+
+    /* 远处访客的鹦鹉 */
+    for (const r of remotes) updateRemote(r, elapsed, dt);
+  }
+
+  /* 场景内文字：跳出（空中正面朝向相机）→ 慢速下落 → 与鹦鹉、其他文字碰撞 → 翻滚、倾倒、堆积 → 淡出回收 */
+  for (let i = speeches.length - 1; i >= 0; i--){
+    const s = speeches[i];
+    s.life += dt;
+    if (!s.settled){
+      s.vy -= SPEECH_GRAVITY * dt;
+      s.x += s.vx * dt;
+      if (s.x > s.xMax){ s.x = s.xMax; s.vx = 0; }   /* 撞到画面右缘：停住，不出画 */
+      s.y += s.vy * dt;
+      s.z += s.vz * dt;
+      if (s.tumbling){
+        /* 翻滚：绕随机轴旋转并逐渐阻尼，落地后姿态各不相同 */
+        const ang = s.angVel.length();
+        if (ang > 1e-4){
+          _spQ.setFromAxisAngle(_spV.copy(s.angVel).divideScalar(ang), ang * dt);
+          s.quat.premultiply(_spQ).normalize();
+        }
+        s.angVel.multiplyScalar(Math.max(0, 1 - 1.4 * dt));
+        updateSpeechExtents(s);
+      }
+      /* 与鹦鹉身体碰撞（椭球）；碰到后速度已在碰撞里反弹 */
+      const hitParrot = collideParrot(s);
+      if (hitParrot && Math.abs(s.vy) <= 0.7){
+        settleSpeech(s);
+      } else {
+        /* 与其他文字碰撞（AABB） + 地面 y=0 */
+        let contact = collideSpeeches(s);
+        if (s.y - s.ey <= 0 && s.vy <= 0){ s.y = s.ey; contact = true; }
+        if (contact){
+          if (Math.abs(s.vy) > 0.7){
+            s.vy = -s.vy * SPEECH_BOUNCE;      /* 弹起，速度衰减 */
+            s.vx *= 0.55; s.vz *= 0.55;
+            if (!s.tumbling){
+              /* 第一次砸到地面/堆上：获得一个随机翻滚角速度，像被撞歪的积木 */
+              s.tumbling = true;
+              s.angVel.set(rand(-2.4, 2.4), rand(-3.0, 3.0), rand(-1.6, 1.6));
+            } else {
+              s.angVel.multiplyScalar(0.6);
+            }
+          } else {
+            settleSpeech(s);
+          }
+        }
+      }
+    }
+    const fadeIn = Math.min(1, s.life / 0.22);
+    const fadeOut = Math.min(1, Math.max(0, (SPEECH_TTL - s.life) / 0.6));
+    const op = Math.min(fadeIn, fadeOut);
+    s.mat.opacity = op;
+    s.mesh.position.set(s.x, s.y, s.z);
+    s.mesh.quaternion.copy(s.quat);
+    if (s.life >= SPEECH_TTL){
+      disposeSpeech(s);
+      speeches.splice(i, 1);
+      resettleSpeeches();
+    }
+  }
+
+  renderer.render(scene, camera);
+  requestAnimationFrame(tick);
+}
+requestAnimationFrame(tick);
+
+/* ---------------------------------------------------------------- resize */
+function resize(){
+  const w = window.innerWidth, h = window.innerHeight;
+  /* 1.8 -> 1.5：高 DPR 下全屏抗锯齿的填充成本太高，两个页面时会挤爆核显 */
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.5));
+  renderer.setSize(w, h, false);
+  camera.aspect = w / h;
+  if (visitTarget) frameVisit(); else frameCamera();
+  buildRemoteSlots();   /* 窗口变化后按新比例重算远处槽位并让地面的鸟挪过去 */
+  layoutRemotes();
+}
+window.addEventListener('resize', resize);
+resize();
+
+/* ---------------------------------------------------------------- camera & colour sampling */
+const camVideo = document.querySelector('#cam');
+
+let stream = null, segmenter = null, running = false, segBusy = false;
+let clothesIndex = 4;
+const sampleCanvas = document.createElement('canvas');
+sampleCanvas.width = 320; sampleCanvas.height = 240;
+const sampleCtx = sampleCanvas.getContext('2d', { willReadFrequently:true });
+
+async function ensureSegmenter(){
+  if (segmenter) return segmenter;
+  const vision = await import('./vendor/mediapipe/vision_bundle.mjs');
+  const fileset = await vision.FilesetResolver.forVisionTasks('./vendor/mediapipe');
+  const options = (delegate) => ({
+    baseOptions: { modelAssetPath: './vendor/mediapipe/selfie_multiclass_256x256.tflite', delegate },
+    runningMode: 'VIDEO',
+    outputCategoryMask: true,
+    outputConfidenceMasks: false
+  });
+  try {
+    segmenter = await vision.ImageSegmenter.createFromOptions(fileset, options('GPU'));
+  } catch (e){
+    segmenter = await vision.ImageSegmenter.createFromOptions(fileset, options('CPU'));
+  }
+  try {
+    const labels = segmenter.getLabels ? segmenter.getLabels() : null;
+    if (labels){
+      const i = labels.findIndex((l) => /cloth|apparel|shirt|upper/i.test(l));
+      if (i >= 0) clothesIndex = i;
+    }
+  } catch (e){ /* keep the default clothes channel */ }
+  return segmenter;
+}
+
+/* -- turn a bag of pixels into a handful of well separated dominant colours */
+function dominantColors(pixels, mask, mw, mh, cw, ch){
+  const bins = new Map();
+  for (let y = 0; y < ch; y += 2){
+    const my = Math.min(mh - 1, (y / ch * mh) | 0);
+    for (let x = 0; x < cw; x += 2){
+      const mx = Math.min(mw - 1, (x / cw * mw) | 0);
+      if (mask[my * mw + mx] !== clothesIndex) continue;
+      const i = (y * cw + x) * 4;
+      const r = pixels[i], g = pixels[i + 1], b = pixels[i + 2];
+      const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+      if (lum < 18) continue;                          /* 只扔掉几乎全黑的 */
+      const key = ((r >> 4) << 8) | ((g >> 4) << 4) | (b >> 4);
+      const e = bins.get(key);
+      if (e){ e.n++; e.r += r; e.g += g; e.b += b; } else bins.set(key, { n:1, r, g, b });
+    }
+  }
+  const list = [...bins.values()].filter((e) => e.n >= 2)
+    .map((e) => [e.r / e.n, e.g / e.n, e.b / e.n, e.n])
+    .sort((a, b) => b[3] - a[3]);
+
+  const chosen = [];
+  for (const c of list){
+    if (chosen.every((q) => Math.hypot(q[0] - c[0], q[1] - c[1], q[2] - c[2]) > 38)){
+      chosen.push(c);
+      if (chosen.length === 5) break;
+    }
+  }
+  return chosen;
+}
+
+/* -- 一轮采样结束后：把 10 次采样的所有主色合并计票（按像素数加权），
+   出现频率最高（票数最多）的量化桶胜出，桶内做加权平均得到最终颜色。
+   颜色连续值每次略有偏差，16 级/通道的量化把它们归到同一桶，等价于众数 */
+function aggregateSamples(bag){
+  const bins = new Map();
+  for (const cols of bag){
+    for (const c of cols){
+      const key = ((c[0] >> 4) << 8) | ((c[1] >> 4) << 4) | (c[2] >> 4);
+      const e = bins.get(key);
+      if (e){ e.n += c[3]; e.r += c[0] * c[3]; e.g += c[1] * c[3]; e.b += c[2] * c[3]; }
+      else bins.set(key, { n: c[3], r: c[0] * c[3], g: c[1] * c[3], b: c[2] * c[3] });
+    }
+  }
+  const list = [...bins.values()].map((e) => [e.r / e.n, e.g / e.n, e.b / e.n, e.n])
+    .sort((a, b) => b[3] - a[3]);
+  const chosen = [];
+  for (const c of list){
+    if (chosen.every((q) => Math.hypot(q[0] - c[0], q[1] - c[1], q[2] - c[2]) > 38)){
+      chosen.push(c);
+      if (chosen.length === 5) break;
+    }
+  }
+  return chosen;
+}
+
+/* -- 颜色平滑：每隔采样循环检查一次，相似度高就不刷 targetColor
+   让颜色变化至少间隔 ~1.5s 且有足够差异才换一次，避免闪 */
+let _lastAppliedCols = null;
+let _lastAppliedAt = 0;
+function _colsSimilar(a, b){
+  if (!a || !b || a.length !== b.length) return false;
+  let total = 0;
+  for (let i = 0; i < a.length; i++){
+    /* 每对主色的欧氏距离，除以 255 归一化 */
+    total += Math.hypot(a[i][0] - b[i][0], a[i][1] - b[i][1], a[i][2] - b[i][2]) / 255;
+  }
+  return total / a.length < 0.10;   /* 平均每对主色差 < 25/255 就视为差不多 */
+}
+
+/* -- 从衣服 mask 里裁一块方形 patch，用来当三平面投影纹理 */
+function grabClothesPatch(pixels, mask, mw, mh, cw, ch, outSize){
+  /* 1. 找衣服像素的 bounding box + 衣服平均色（用来填 mask 外的像素防黑边） */
+  let minX = cw, minY = ch, maxX = -1, maxY = -1;
+  let avgR = 0, avgG = 0, avgB = 0, count = 0;
+  for (let y = 0; y < ch; y++){
+    const my = Math.min(mh - 1, (y / ch * mh) | 0);
+    for (let x = 0; x < cw; x++){
+      const mx = Math.min(mw - 1, (x / cw * mw) | 0);
+      if (mask[my * mw + mx] !== clothesIndex) continue;
+      if (x < minX) minX = x;
+      if (x > maxX) maxX = x;
+      if (y < minY) minY = y;
+      if (y > maxY) maxY = y;
+      const i = (y * cw + x) * 4;
+      avgR += pixels[i]; avgG += pixels[i + 1]; avgB += pixels[i + 2]; count++;
+    }
+  }
+  if (count < 240) return null;   /* 衣服太小，裁出来只会是一片糊 */
+  avgR = Math.round(avgR / count);
+  avgG = Math.round(avgG / count);
+  avgB = Math.round(avgB / count);
+
+  /* 2. 取衣服 bbox 里最大的方形。
+     旧做法要求方框内每个像素都属于衣服，实际几乎总是失败（边缘一碰到领口就放弃），
+     所以这里直接按 bbox 裁，再把非衣服像素抹成平均色。 */
+  const side = Math.min(maxX - minX + 1, maxY - minY + 1, cw, ch);
+  if (side < 16) return null;
+  const sx = Math.round((minX + maxX + 1 - side) / 2);
+  const sy = Math.round((minY + maxY + 1 - side) / 2);
+
+  /* 3. 裁下来铺到 patch 画布上，先填平均色避免边缘发黑 */
+  patternCtx.imageSmoothingEnabled = true;
+  patternCtx.imageSmoothingQuality = 'high';
+  patternCtx.fillStyle = `rgb(${avgR},${avgG},${avgB})`;
+  patternCtx.fillRect(0, 0, outSize, outSize);
+  patternCtx.drawImage(sampleCanvas, sx, sy, side, side, 0, 0, outSize, outSize);
+
+  /* 4. 方框边缘会带上背景、脖子和脸：不属于衣服的像素一律抹成平均色 */
+  const pat = patternCtx.getImageData(0, 0, outSize, outSize);
+  const d = pat.data;
+  for (let py = 0; py < outSize; py++){
+    const my = Math.min(mh - 1, Math.max(0, ((sy + (py + 0.5) / outSize * side) / ch * mh) | 0));
+    for (let px = 0; px < outSize; px++){
+      const mx = Math.min(mw - 1, Math.max(0, ((sx + (px + 0.5) / outSize * side) / cw * mw) | 0));
+      if (mask[my * mw + mx] === clothesIndex) continue;
+      const i = (py * outSize + px) * 4;
+      d[i] = avgR; d[i + 1] = avgG; d[i + 2] = avgB; d[i + 3] = 255;
+    }
+  }
+  patternCtx.putImageData(pat, 0, 0);
+  return true;
+}
+
+const hsl = { h:0, s:0, l:0 };
+function tune(rgb, satBoost, lightShift){
+  /* 准确采样：只做极轻微的提升，不硬抬高、不拉伸对比度 */
+  const c = new THREE.Color(rgb[0] / 255, rgb[1] / 255, rgb[2] / 255);
+  c.getHSL(hsl);
+  c.setHSL(
+    hsl.h,
+    THREE.MathUtils.clamp(hsl.s * satBoost, 0.05, 1.0),
+    THREE.MathUtils.clamp(hsl.l + lightShift, 0.08, 0.95)
+  );
+  return c;
+}
+
+/* 腮红固定为粉红色，永远不跟着衣服采样走 */
+const CHEEK_FIXED_RGB = [230, 41, 41];   /* #E62929 */
+
+/* 把当前调色板广播给留言模块 → 上报服务器 → 其他访客的鹦鹉跟着变色 */
+function reportPalette(){
+  const colors = {};
+  for (const k of PART_KEYS) colors[k] = '#' + targetColor[k].getHexString();
+  window.dispatchEvent(new CustomEvent('parrot-colors', {
+    detail: { colors, pattern: headUniforms.uPatternStrength.value > 0 }
+  }));
+}
+
+function applyColors(cols, force){
+  /* debounce：不够久 / 颜色太像 → 跳过（force=true 的采样轮定色不受限）
+     允许一次 cols 为空（代表没识别到衣服）的直接应用，让它回到默认色 */
+  const now = performance.now();
+  if (!force && _lastAppliedCols && cols && cols.length){
+    if (now - _lastAppliedAt < 1500) return false;
+    if (_colsSimilar(_lastAppliedCols, cols)) return false;
+  }
+  if (!cols || !cols.length){
+    /* 没识别到衣服：把身体颜色退回到默认色 */
+    targetColor.head.copy(new THREE.Color(DEFAULT_PALETTE.head));
+    targetColor.body.copy(new THREE.Color(DEFAULT_PALETTE.body));
+    targetColor.wing.copy(new THREE.Color(DEFAULT_PALETTE.wing));
+    targetColor.tail.copy(new THREE.Color(DEFAULT_PALETTE.tail));
+    targetColor.cheek.copy(tune(CHEEK_FIXED_RGB, 1.0, 0.0));
+    _lastAppliedCols = null;
+    _lastAppliedAt = now;
+    reportPalette();
+    return false;
+  }
+  const c0 = cols[0], c1 = cols[1] || cols[0], c2 = cols[2] || cols[0],
+        c3 = cols[3] || cols[0];
+  /* 接近 1 的 satBoost → 准确反映衣服原色，只加一点点层次 */
+  targetColor.head.copy(tune(c1, 1.06, 0.04));
+  targetColor.body.copy(tune(c0, 1.08, 0.0));
+  targetColor.wing.copy(tune(c2, 1.12, -0.04));
+  targetColor.tail.copy(tune(c3, 1.14, -0.08));
+  /* 腮红永远粉红 */
+  targetColor.cheek.copy(tune(CHEEK_FIXED_RGB, 1.0, 0.0));
+  _lastAppliedCols = cols.map((c) => c.slice(0, 3));
+  _lastAppliedAt = now;
+  reportPalette();
+  return true;
+}
+
+/* ---------------------------------------------------------------- 采样轮次
+   每秒采一次 × 10 次 → 各次主色合并计票取众数 → 定色并关闭摄像头。
+   轮内颜色/纹理先不应用到鹦鹉身上，结束时一次性切换（targetColor 自带平滑），
+   点击画面任意处可再开一轮 */
+const SAMPLE_TOTAL = 10;
+const SAMPLE_INTERVAL_MS = 1000;
+let sampling = false, sampleCount = 0, sampleTimer = 0;
+const sampleBag = [];
+let roundHasPatch = false;
+
+async function sampleOnce(){
+  /* 后台标签页不参与分割：interval 被节流且摄像头空耗，这一秒跳过、不计次 */
+  if (document.hidden || !running || segBusy || !segmenter || camVideo.readyState < 2) return;
+  segBusy = true;
+  let result = null;
+  try {
+    result = segmenter.segmentForVideo(camVideo, performance.now());
+    const mask = result.categoryMask;
+    const mw = mask.width, mh = mask.height;
+    const bytes = mask.getAsUint8Array();
+
+    sampleCtx.drawImage(camVideo, 0, 0, sampleCanvas.width, sampleCanvas.height);
+    const img = sampleCtx.getImageData(0, 0, sampleCanvas.width, sampleCanvas.height);
+    const cols = dominantColors(img.data, bytes, mw, mh, sampleCanvas.width, sampleCanvas.height);
+
+    if (cols.length){
+      sampleBag.push(cols);   /* 先收集，轮结束才聚合定色 */
+      const ok = grabClothesPatch(img.data, bytes, mw, mh, sampleCanvas.width, sampleCanvas.height, PAT_SIZE);
+      /* patch 先画进 patternCanvas 但不上传纹理，轮结束时用最后一次成功的 */
+      if (ok) roundHasPatch = true;
+    }
+    sampleCount++;
+    if (sampleCount >= SAMPLE_TOTAL) finishRound();
+  } catch (err){
+    console.warn('segment error', err);
+  } finally {
+    /* 即使中途抛异常也要释放 GPU 掩码纹理，否则每次异常漏一张 */
+    if (result && result.close) result.close();
+    segBusy = false;
+  }
+}
+
+function finishRound(){
+  stopSampleRound();
+  if (sampleBag.length){
+    /* 十次采样的主色计票，取出现频率最高的颜色作为鹦鹉配色 */
+    applyColors(aggregateSamples(sampleBag), true);
+    if (roundHasPatch){
+      patternTexture.needsUpdate = true;
+      headUniforms.uPatternStrength.value = 1.0;   /* 采到衣服即整块贴上去 */
+    }
+  } else {
+    applyColors(null, true);                       /* 一整轮都没认出衣服 → 回默认色 */
+  }
+}
+
+function stopSampleRound(){
+  clearInterval(sampleTimer);
+  sampling = false;
+  if (stream){
+    stream.getTracks().forEach((t) => t.stop());   /* 关掉摄像头，指示灯熄灭 */
+    stream = null;
+  }
+  camVideo.srcObject = null;
+  running = false;
+}
+
+function startSampleRound(){
+  if (sampling) return;
+  sampling = true;
+  sampleCount = 0;
+  sampleBag.length = 0;
+  roundHasPatch = false;
+  startCamera().then(() => {
+    if (!running){ sampling = false; return; }     /* 权限被拒或摄像头不可用 */
+    sampleTimer = setInterval(sampleOnce, SAMPLE_INTERVAL_MS);
+  }).catch(() => { sampling = false; });
+}
+
+async function startCamera(){
+  try {
+    /* 降低采集分辨率与帧率：采样画布只有 320x240，高分辨率只会白白增加解码开销 */
+    stream = await navigator.mediaDevices.getUserMedia({
+      video: { facingMode:'user', width:{ ideal:640 }, height:{ ideal:480 }, frameRate:{ ideal:15, max:24 } },
+      audio: false
+    });
+  } catch (e){
+    /* 用户拒绝或不可用：静默失败，页面保持可点（running 保持 false，轮次自然结束） */
+    return;
+  }
+  camVideo.srcObject = stream;
+  await camVideo.play().catch(() => {});
+  running = true;
+  try {
+    await ensureSegmenter();
+    await new Promise((r) => requestAnimationFrame(r));
+    try {
+      const warm = segmenter.segmentForVideo(camVideo, performance.now());
+      if (warm.categoryMask) warm.categoryMask.getAsUint8Array();
+      if (warm.close) warm.close();
+    } catch (e){ /* first call may fail before the video is ready */ }
+  } catch (e){
+    console.error(e);
+  }
+}
+</script>
+</body>
+</html>
